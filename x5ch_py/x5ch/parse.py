@@ -54,18 +54,63 @@ def _clean_content(content_html: str) -> str:
     return H_RESTORE_PATTERN.sub(lambda m: f"h{m.group(0)}", text)
 
 
+UID_TOKEN_PATTERN = re.compile(r"ID:\S+")
+
+
+def post_num(node) -> int | None:
+    """レス番号を取り出す。
+
+    現行のread.cgiでは番号は <button class="postid"> に移り、span.postid は
+    存在しない。旧形式(span.postid)とも両対応するため要素種別を固定せず、
+    それも無い場合はレス要素自身の id / data-id 属性を使う。
+    """
+    id_node = node.css_first(".postid")
+    if id_node is not None:
+        try:
+            return int(id_node.text(strip=True))
+        except ValueError:
+            pass
+    for attr in ("data-id", "id"):
+        raw = node.attributes.get(attr) or ""
+        if raw.isdigit():
+            return int(raw)
+    return None
+
+
+def post_date_text(node) -> str:
+    """投稿日時文字列を取り出す(現行: <time class="date">、旧: span.date)。"""
+    date_node = node.css_first(".date")
+    if date_node is None:
+        return ""
+    return date_node.text(strip=True)
+
+
+def post_uid_text(node) -> str:
+    """"ID:xxxx" 形式の投稿者IDを取り出す。
+
+    現行ではレス要素の data-userid 属性が最も確実。無い場合は .uid 要素
+    (現行は button.uid で末尾に " [n]" の投稿数カウンタが付く)から
+    IDトークンだけを抜く。旧形式の span.uid にもそのまま効く。
+    """
+    attr = node.attributes.get("data-userid") or ""
+    if attr:
+        return attr.strip()
+    uid_node = node.css_first(".uid")
+    if uid_node is not None:
+        m = UID_TOKEN_PATTERN.search(uid_node.text(strip=True))
+        if m:
+            return m.group(0)
+    return ""
+
+
 def parse_posts(html_content: str) -> list[Post]:
     """スレッドHTMLから軽量なPost一覧(TUI/search/read等の用途向け)を抽出する。"""
     tree = HTMLParser(html_content)
     posts: list[Post] = []
 
     for node in post_nodes(tree):
-        id_node = node.css_first("span.postid")
-        if id_node is None:
-            continue
-        try:
-            num = int(id_node.text(strip=True))
-        except ValueError:
+        num = post_num(node)
+        if num is None:
             continue
 
         name = "名無し"
@@ -73,15 +118,8 @@ def parse_posts(html_content: str) -> list[Post]:
         if name_node is not None:
             name = HTML_TAG_PATTERN.sub("", inner_html(name_node)).strip() or name
 
-        date = ""
-        date_node = node.css_first("span.date")
-        if date_node is not None:
-            date = date_node.text(strip=True)
-
-        uid = ""
-        uid_node = node.css_first("span.uid")
-        if uid_node is not None:
-            uid = uid_node.text(strip=True)
+        date = post_date_text(node)
+        uid = post_uid_text(node)
         date = f"{date} {uid}"
 
         content_node = node.css_first("div.post-content")

@@ -9,7 +9,15 @@ from datetime import datetime, timedelta, timezone
 
 from selectolax.parser import HTMLParser
 
-from .parse import H_RESTORE_PATTERN, HTML_TAG_PATTERN, inner_html, post_nodes
+from .parse import (
+    H_RESTORE_PATTERN,
+    HTML_TAG_PATTERN,
+    inner_html,
+    post_date_text,
+    post_nodes,
+    post_num,
+    post_uid_text,
+)
 
 MAIL_LINK_PATTERN = re.compile(
     r'<a\s+[^>]*href="/cdn-cgi/l/email-protection#([0-9a-fA-F]+)"[^>]*>(.*?)</a>'
@@ -171,12 +179,8 @@ def parse_posts_for_export(html_content: str, thread_external_id: str) -> list[E
     posts: list[ExportPost] = []
 
     for node in post_nodes(tree):
-        id_node = node.css_first("span.postid")
-        if id_node is None:
-            continue
-        try:
-            num = int(id_node.text(strip=True))
-        except ValueError:
+        num = post_num(node)
+        if num is None:
             continue
 
         author_display = "名無し"
@@ -194,16 +198,9 @@ def parse_posts_for_export(html_content: str, thread_external_id: str) -> list[E
             else:
                 author_display = HTML_TAG_PATTERN.sub("", raw_name).strip() or author_display
 
-        posted_at_raw = ""
-        date_node = node.css_first("span.date")
-        if date_node is not None:
-            posted_at_raw = date_node.text(strip=True)
+        posted_at_raw = post_date_text(node)
 
-        user_id = ""
-        uid_node = node.css_first("span.uid")
-        if uid_node is not None:
-            uid_text = uid_node.text(strip=True)
-            user_id = re.sub(r"^ID:", "", uid_text).strip()
+        user_id = re.sub(r"^ID:", "", post_uid_text(node)).strip()
 
         content_node = node.css_first("div.post-content")
         body_html = inner_html(content_node)
