@@ -17,6 +17,7 @@ from ..config import load_config
 from ..errors import BrowserError, NetworkFetchError, ThreadGoneError
 from ..history import Manager, NullHistory
 from ..models import Post, ThreadInfo
+from .. import search as search_mod
 from ..webhook import broadcast_posts, load_webhook_urls
 
 
@@ -37,19 +38,34 @@ def _write_envelope(env: dict, file=sys.stdout) -> None:
 
 
 async def run_search_command(args: list[str]) -> int:
-    if not args:
+    backend = "auto"
+    sort_mode = "asis"
+    rest: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--backend" and i + 1 < len(args):
+            backend = args[i + 1]
+            i += 2
+        elif args[i] == "--sort" and i + 1 < len(args):
+            sort_mode = args[i + 1]
+            i += 2
+        else:
+            rest.append(args[i])
+            i += 1
+    if not rest:
         _write_envelope(
-            {"ok": False, "error": "使い方: x5ch search <keyword>", "error_type": "other"},
+            {"ok": False, "error": "使い方: x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]", "error_type": "other"},
             file=sys.stderr,
         )
         return 1
-    keyword = args[0]
+    keyword = rest[0]
 
     cfg = load_config()
     browser = Browser(cfg.user_agent, NullHistory(), cfg.cache_expiration)
 
     try:
-        results = await browser.search_global(keyword)
+        results = await browser.search_global(keyword, backend)
+        results = search_mod.sort_results(results, sort_mode)
     except Exception as ex:
         _write_envelope(
             {

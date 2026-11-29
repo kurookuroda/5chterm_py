@@ -1,0 +1,427 @@
+diff --git a/x5ch_py/tests/find_result_fixture.html b/x5ch_py/tests/find_result_fixture.html
+new file mode 100644
+index 0000000..3d281af
+--- /dev/null
++++ b/x5ch_py/tests/find_result_fixture.html
+@@ -0,0 +1,14 @@
++<html><body>
++<div class="list_line">
++                            <a class="list_line_link" href="//greta.5ch.io/test/read.cgi/poverty/1795860860">
++                                <div class="list_line_link_title">【悲報】楽天ユーザー、個人情報が流出したため金属バットを購入wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww  [862423712] (508)</div>
++                            </a>
++<div class="list_line">
++                            <a class="list_line_link" href="//egg.5ch.io/test/read.cgi/stock/1795829409">
++                                <div class="list_line_link_title">楽天証券 part224  (285)</div>
++                            </a>
++<div class="list_line">
++                            <a class="list_line_link" href="//krsw.5ch.io/test/read.cgi/ghard/1795864781">
++                                <div class="list_line_link_title">【悲報】楽天ユーザー、護身用の金属バット&amp;#127951;を購入ｗｗｗｗ  (13)</div>
++                            </a>
++</body></html>
+\ No newline at end of file
+diff --git a/x5ch_py/tests/test_search.py b/x5ch_py/tests/test_search.py
+new file mode 100644
+index 0000000..ccab6b5
+--- /dev/null
++++ b/x5ch_py/tests/test_search.py
+@@ -0,0 +1,158 @@
++"""search.py のバックエンド別テスト。
++
++find 用フィクスチャ (find_result_fixture.html) は 2026-11-29 に
++find.5ch.io の実応答から切り出したもの。合成HTMLではなく実物を使う。
++"""
++import asyncio
++import pathlib
++import sys
++import unittest
++
++sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
++
++from x5ch import search as search_mod
++from x5ch.errors import SearchError
++
++FIXTURE = pathlib.Path(__file__).parent / "find_result_fixture.html"
++
++
++class StubFetcher:
++    def __init__(self, body: bytes):
++        self.body = body
++        self.urls: list[str] = []
++
++    async def fetch(self, url: str):
++        self.urls.append(url)
++        return self.body, {}
++
++
++class StubHistory:
++    async def get_last_read(self, board_url: str, dat_file: str) -> int:
++        return 0
++
++
++class FindBackendTest(unittest.TestCase):
++    def test_parses_real_find_html(self):
++        body = FIXTURE.read_bytes()
++        fetcher = StubFetcher(body)
++        results = asyncio.run(
++            search_mod.search_global(fetcher, StubHistory(), "楽天証券", backend="find")
++        )
++        self.assertTrue(fetcher.urls[0].startswith("https://find.5ch.io/search?q="))
++        self.assertEqual(len(results), 3)
++
++        first = results[0]
++        self.assertEqual(first.dat_file, "1795860860.dat")
++        self.assertEqual(first.board_url, "https://greta.5ch.io/poverty/")
++        self.assertEqual(first.count, 508)
++        # 末尾の [数字] 注記と (件数) が題名から除かれていること
++        self.assertNotIn("[862423712]", first.title)
++        self.assertTrue(first.title.startswith("【悲報】楽天ユーザー"))
++
++        second = results[1]
++        self.assertEqual(second.title, "楽天証券 part224")
++        self.assertEqual(second.count, 285)
++
++    def test_unknown_backend_raises(self):
++        fetcher = StubFetcher(b"")
++        with self.assertRaises(SearchError):
++            asyncio.run(
++                search_mod.search_global(fetcher, StubHistory(), "x", backend="nope")
++            )
++
++
++class RouterFetcher:
++    """URLの前方一致で応答を振り分けるスタブ。値は bytes か例外。"""
++
++    def __init__(self, routes: dict):
++        self.routes = routes
++        self.urls: list[str] = []
++
++    async def fetch(self, url: str):
++        self.urls.append(url)
++        for prefix, resp in self.routes.items():
++            if url.startswith(prefix):
++                if isinstance(resp, Exception):
++                    raise resp
++                return resp, {}
++        raise AssertionError(f"unexpected url: {url}")
++
++
++FIND_HTML = pathlib.Path(__file__).parent.joinpath("find_result_fixture.html").read_bytes()
++FF5CH_HTML = (
++    '<a href="https://medaka.5ch.io/test/read.cgi/market/1791329113/">'
++    "GMOクリック証券@part110 (21)</a>"
++).encode()
++
++
++class AutoBackendTest(unittest.TestCase):
++    def test_find_success_skips_ff5ch(self):
++        fetcher = RouterFetcher(
++            {"https://find.5ch.io/": FIND_HTML, "https://ff5ch.syoboi.jp/": FF5CH_HTML}
++        )
++        results = asyncio.run(search_mod.search_global(fetcher, StubHistory(), "楽天証券"))
++        self.assertEqual(len(results), 3)
++        self.assertEqual(len(fetcher.urls), 1)
++        self.assertTrue(fetcher.urls[0].startswith("https://find.5ch.io/"))
++
++    def test_find_error_falls_back_to_ff5ch(self):
++        from x5ch.errors import FetchError
++
++        fetcher = RouterFetcher(
++            {
++                "https://find.5ch.io/": FetchError("HTTP Error: 500"),
++                "https://ff5ch.syoboi.jp/": FF5CH_HTML,
++            }
++        )
++        results = asyncio.run(search_mod.search_global(fetcher, StubHistory(), "GMO"))
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0].title, "GMOクリック証券@part110")
++        self.assertEqual(len(fetcher.urls), 2)
++
++    def test_find_empty_falls_back_to_ff5ch(self):
++        fetcher = RouterFetcher(
++            {"https://find.5ch.io/": b"<html></html>", "https://ff5ch.syoboi.jp/": FF5CH_HTML}
++        )
++        results = asyncio.run(search_mod.search_global(fetcher, StubHistory(), "GMO"))
++        self.assertEqual(len(results), 1)
++        self.assertEqual(len(fetcher.urls), 2)
++
++
++class Ff5chBackendTest(unittest.TestCase):
++    def test_ff5ch_backend(self):
++        fetcher = StubFetcher(FF5CH_HTML)
++        results = asyncio.run(
++            search_mod.search_global(fetcher, StubHistory(), "GMO", backend="ff5ch")
++        )
++        self.assertTrue(fetcher.urls[0].startswith("https://ff5ch.syoboi.jp/?q="))
++        self.assertEqual(len(results), 1)
++        self.assertEqual(results[0].title, "GMOクリック証券@part110")
++        self.assertEqual(results[0].count, 21)
++
++
++if __name__ == "__main__":
++    unittest.main()
++
++
++class SortResultsTest(unittest.TestCase):
++    def _mk(self, dat: str, count: int):
++        from x5ch.models import ThreadInfo
++
++        return ThreadInfo(
++            dat_file=f"{dat}.dat", title="t", count=count, ikioi=0.0,
++            board_url="https://medaka.5ch.io/market/", last_read=0,
++            url=f"https://medaka.5ch.io/test/read.cgi/market/{dat}/",
++        )
++
++    def test_sort_new_uses_dat_desc(self):
++        rs = [self._mk("1700000000", 5), self._mk("1790000000", 1), self._mk("1750000000", 9)]
++        out = search_mod.sort_results(rs, "new")
++        self.assertEqual([r.dat_file for r in out],
++                         ["1790000000.dat", "1750000000.dat", "1700000000.dat"])
++
++    def test_sort_count_and_asis_and_unknown(self):
++        rs = [self._mk("1700000000", 5), self._mk("1790000000", 1)]
++        self.assertEqual(search_mod.sort_results(rs, "count")[0].count, 5)
++        self.assertEqual(search_mod.sort_results(rs, "asis"), rs)
++        with self.assertRaises(SearchError):
++            search_mod.sort_results(rs, "bogus")
+diff --git a/x5ch_py/x5ch/browser.py b/x5ch_py/x5ch/browser.py
+index 99a74f7..04531a5 100644
+--- a/x5ch_py/x5ch/browser.py
++++ b/x5ch_py/x5ch/browser.py
+@@ -76,8 +76,8 @@ class Browser:
+ 
+         return threads
+ 
+-    async def search_global(self, keyword: str) -> list[ThreadInfo]:
+-        return await search_mod.search_global(self._fetcher, self._history, keyword)
++    async def search_global(self, keyword: str, backend: str = "auto") -> list[ThreadInfo]:
++        return await search_mod.search_global(self._fetcher, self._history, keyword, backend)
+ 
+     async def export_thread_data(
+         self, board_url: str, dat_file: str, since_num: int = 0
+diff --git a/x5ch_py/x5ch/cli/main.py b/x5ch_py/x5ch/cli/main.py
+index fc60573..ad03755 100644
+--- a/x5ch_py/x5ch/cli/main.py
++++ b/x5ch_py/x5ch/cli/main.py
+@@ -17,6 +17,7 @@ from ..config import load_config
+ from ..errors import BrowserError, NetworkFetchError, ThreadGoneError
+ from ..history import Manager, NullHistory
+ from ..models import Post, ThreadInfo
++from .. import search as search_mod
+ from ..webhook import broadcast_posts, load_webhook_urls
+ 
+ 
+@@ -37,19 +38,34 @@ def _write_envelope(env: dict, file=sys.stdout) -> None:
+ 
+ 
+ async def run_search_command(args: list[str]) -> int:
+-    if not args:
++    backend = "auto"
++    sort_mode = "asis"
++    rest: list[str] = []
++    i = 0
++    while i < len(args):
++        if args[i] == "--backend" and i + 1 < len(args):
++            backend = args[i + 1]
++            i += 2
++        elif args[i] == "--sort" and i + 1 < len(args):
++            sort_mode = args[i + 1]
++            i += 2
++        else:
++            rest.append(args[i])
++            i += 1
++    if not rest:
+         _write_envelope(
+-            {"ok": False, "error": "使い方: x5ch search <keyword>", "error_type": "other"},
++            {"ok": False, "error": "使い方: x5ch search <keyword> [--backend auto|find|ff5ch] [--sort asis|new|count]", "error_type": "other"},
+             file=sys.stderr,
+         )
+         return 1
+-    keyword = args[0]
++    keyword = rest[0]
+ 
+     cfg = load_config()
+     browser = Browser(cfg.user_agent, NullHistory(), cfg.cache_expiration)
+ 
+     try:
+-        results = await browser.search_global(keyword)
++        results = await browser.search_global(keyword, backend)
++        results = search_mod.sort_results(results, sort_mode)
+     except Exception as ex:
+         _write_envelope(
+             {
+diff --git a/x5ch_py/x5ch/search.py b/x5ch_py/x5ch/search.py
+index 69eb222..dc7308e 100644
+--- a/x5ch_py/x5ch/search.py
++++ b/x5ch_py/x5ch/search.py
+@@ -1,6 +1,15 @@
+-"""全板横断検索。Crystal版 fivechbrowser/search.cr に対応。"""
++"""全板横断検索。Crystal版 fivechbrowser/search.cr に対応。
++
++検索バックエンドは2つある。
++- find: 公式 find.5ch.io のスレタイ検索。拾う範囲が広いが並びは勢い順で緩い。
++- ff5ch: ff5ch.syoboi.jp のスレタイ検索。題名一致の精度は高いが件数は少ない。
++既定の backend="auto" は find を主、ff5ch を副とし、find がエラーになるか
++0件だった場合に ff5ch へ自動で切り替える。
++どちらも結果HTMLから read.cgi リンクを抜く方式で、得られる情報は同等。
++"""
+ from __future__ import annotations
+ 
++import html
+ import re
+ from urllib.parse import quote_plus
+ 
+@@ -11,15 +20,25 @@ from .parse import HTML_TAG_PATTERN
+ from .threads import HistoryStore
+ 
+ SEARCH_BASE_URL = "https://ff5ch.syoboi.jp/?q="
++FIND_SEARCH_BASE_URL = "https://find.5ch.io/search?q="
+ 
+ SEARCH_RESULT_PATTERN = re.compile(
+     r'<a\s+[^>]*href="(https?://[^.]+\.5ch\.(?:net|io)/test/read\.cgi/[^/]+/\d+/?)"[^>]*>(.+?)</a>',
+     re.IGNORECASE,
+ )
++# find.5ch.io の結果は <a class="list_line_link" href="//host/test/read.cgi/...">
++# の中に <div class="list_line_link_title">題名 (件数)</div> が入る形。
++FIND_RESULT_PATTERN = re.compile(
++    r'<a\s+class="list_line_link"\s+href="(//[^.]+\.5ch\.(?:net|io)/test/read\.cgi/[^/]+/\d+/?)"[^>]*>'
++    r"\s*<div class=\"list_line_link_title\">(.*?)</div>",
++    re.IGNORECASE | re.DOTALL,
++)
+ THREAD_URL_PATTERN = re.compile(
+-    r"https?://([^.]+)\.5ch\.(?:net|io)/test/read\.cgi/([^/]+)/(\d+)/?"
++    r"(?:https?:)?//([^.]+)\.5ch\.(?:net|io)/test/read\.cgi/([^/]+)/(\d+)/?"
+ )
+ TITLE_COUNT_PATTERN = re.compile(r"^(.*)\((\d+)\)$")
++# find は題名の末尾に [数字] の注記を付けることがある (例: "...購入www [862423712] (508)")。
++FIND_TITLE_NOTE_PATTERN = re.compile(r"\s*\[\d+\]$")
+ 
+ 
+ def to_valid_utf8(body: bytes) -> str:
+@@ -27,38 +46,35 @@ def to_valid_utf8(body: bytes) -> str:
+     return body.decode("utf-8", errors="replace")
+ 
+ 
+-async def search_global(fetcher: Fetcher, history: HistoryStore, keyword: str) -> list[ThreadInfo]:
+-    """キーワードでff5ch経由の全板横断検索を行う。"""
+-    search_url = SEARCH_BASE_URL + quote_plus(keyword)
+-
+-    try:
+-        body, _ = await fetcher.fetch(search_url)
+-    except FetchError as ex:
+-        raise SearchError(f"検索エラー: {ex}") from ex
+-
+-    html_content = to_valid_utf8(body)
+-
++def _clean_title(raw_title: str, *, unescape: bool, strip_note: bool) -> tuple[str, int]:
++    title = HTML_TAG_PATTERN.sub("", raw_title).strip()
++    if unescape:
++        title = html.unescape(title)
++    count = 0
++    cm = TITLE_COUNT_PATTERN.match(title)
++    if cm:
++        title = cm.group(1).strip()
++        try:
++            count = int(cm.group(2))
++        except ValueError:
++            count = 0
++    if strip_note:
++        title = FIND_TITLE_NOTE_PATTERN.sub("", title).strip()
++    return title, count
++
++
++async def _collect_results(
++    matches, history: HistoryStore, *, unescape: bool, strip_note: bool
++) -> list[ThreadInfo]:
+     results: list[ThreadInfo] = []
+ 
+-    for m in SEARCH_RESULT_PATTERN.finditer(html_content):
+-        full_url = m.group(1)
+-        raw_title = m.group(2)
+-
++    for full_url, raw_title in matches:
+         url_parts = THREAD_URL_PATTERN.match(full_url)
+         if not url_parts:
+             continue
+ 
+         server, board_name, dat_num = url_parts.group(1), url_parts.group(2), url_parts.group(3)
+-
+-        title = HTML_TAG_PATTERN.sub("", raw_title).strip()
+-        count = 0
+-        cm = TITLE_COUNT_PATTERN.match(title)
+-        if cm:
+-            title = cm.group(1).strip()
+-            try:
+-                count = int(cm.group(2))
+-            except ValueError:
+-                count = 0
++        title, count = _clean_title(raw_title, unescape=unescape, strip_note=strip_note)
+ 
+         board_url = f"https://{server}.5ch.io/{board_name}/"
+         dat_file = f"{dat_num}.dat"
+@@ -77,3 +93,66 @@ async def search_global(fetcher: Fetcher, history: HistoryStore, keyword: str) -
+         )
+ 
+     return results
++
++
++async def _search_with(
++    fetcher: Fetcher, history: HistoryStore, keyword: str, backend: str
++) -> list[ThreadInfo]:
++    if backend == "ff5ch":
++        search_url = SEARCH_BASE_URL + quote_plus(keyword)
++        pattern = SEARCH_RESULT_PATTERN
++        unescape = False
++        strip_note = False
++    elif backend == "find":
++        search_url = FIND_SEARCH_BASE_URL + quote_plus(keyword)
++        pattern = FIND_RESULT_PATTERN
++        unescape = True
++        strip_note = True
++    else:
++        raise SearchError(f"未知の検索バックエンド: {backend}")
++
++    try:
++        body, _ = await fetcher.fetch(search_url)
++    except FetchError as ex:
++        raise SearchError(f"検索エラー: {ex}") from ex
++
++    html_content = to_valid_utf8(body)
++    matches = [(m.group(1), m.group(2)) for m in pattern.finditer(html_content)]
++    return await _collect_results(matches, history, unescape=unescape, strip_note=strip_note)
++
++
++async def search_global(
++    fetcher: Fetcher, history: HistoryStore, keyword: str, backend: str = "auto"
++) -> list[ThreadInfo]:
++    """キーワードで全板横断検索を行う。
++
++    backend は "auto" (既定: find を主に、失敗・0件なら ff5ch へ切替)、
++    "find"、"ff5ch" のいずれか。
++    """
++    if backend != "auto":
++        return await _search_with(fetcher, history, keyword, backend)
++
++    try:
++        results = await _search_with(fetcher, history, keyword, "find")
++    except SearchError:
++        results = []
++    if results:
++        return results
++    return await _search_with(fetcher, history, keyword, "ff5ch")
++
++
++def sort_results(results: list[ThreadInfo], mode: str) -> list[ThreadInfo]:
++    """検索結果を並べ替える。
++
++    mode:
++    - "asis": バックエンドが返した順のまま (find なら勢い順)。
++    - "new": スレ立て時刻の新しい順。dat番号 (UNIX時刻) の降順で代用する。
++    - "count": レス数の多い順。
++    """
++    if mode == "asis":
++        return results
++    if mode == "new":
++        return sorted(results, key=lambda r: int(r.dat_file.split(".")[0]), reverse=True)
++    if mode == "count":
++        return sorted(results, key=lambda r: r.count, reverse=True)
++    raise SearchError(f"未知のソート方式: {mode}")

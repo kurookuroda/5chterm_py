@@ -76,8 +76,8 @@ class Browser:
 
         return threads
 
-    async def search_global(self, keyword: str) -> list[ThreadInfo]:
-        return await search_mod.search_global(self._fetcher, self._history, keyword)
+    async def search_global(self, keyword: str, backend: str = "auto") -> list[ThreadInfo]:
+        return await search_mod.search_global(self._fetcher, self._history, keyword, backend)
 
     async def export_thread_data(
         self, board_url: str, dat_file: str, since_num: int = 0
